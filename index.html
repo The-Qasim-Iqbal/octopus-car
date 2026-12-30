@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blink Car</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#10161c">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<header>
+  <div class="chip" id="chipEeg"><i></i><span>Octopus off</span></div>
+  <div class="chip" id="chipRate"><span>0 / 250 per second</span></div>
+  <div class="chip" id="chipCar"><i></i><span>Car off</span></div>
+</header>
+<div id="notice" role="alert" hidden></div>
+
+<main>
+  <section id="secCommand">
+    <div id="cmd" class="idle"><div id="arrow" aria-hidden="true">·</div><div id="cmdText" aria-live="polite">Connect the Octopus to start</div></div>
+    <canvas id="trace" aria-label="Live signal"></canvas>
+    <div class="cap"><span id="traceCap">Live signal, all 16 channels</span><span id="blinkCount"></span></div>
+  </section>
+
+  <section>
+    <h2>1. Octopus</h2>
+    <button id="btnEeg" class="main">Connect Octopus</button>
+    <button id="btnDemo" class="link">Try it with a simulated board</button>
+    <div id="demoPad" hidden>
+      <span>Simulate:</span><button data-b="1">1 blink</button><button data-b="2">2 blinks</button><button data-b="3">3 blinks</button>
+    </div>
+    <dl>
+      <dt>Readings per second</dt><dd id="sRate">–</dd>
+      <dt>Lost readings</dt><dd id="sLost">–</dd>
+      <dt>Longest pause</dt><dd id="sGap">–</dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>2. Your blinks</h2>
+    <p id="calInfo">Calibrate each time you put the board on. It takes about 80 seconds.</p>
+    <div class="row"><button id="btnCal" class="main" disabled>Calibrate</button><button id="btnPractice" disabled>Practice, 12 cues</button></div>
+    <div id="practiceOut"></div>
+    <button id="btnSave" class="link" hidden>Save the recording of this session</button>
+  </section>
+
+  <section>
+    <h2>3. Car</h2>
+    <button id="btnCar" class="main">Connect car</button>
+    <label class="switch"><span><b>Blink control</b><small id="armInfo">Needs the Octopus, a calibration and the car</small></span><input type="checkbox" id="arm" role="switch" disabled><i></i></label>
+    <div class="pad"><span>Test one move:</span><button data-m="LEFT" disabled aria-label="Left">←</button><button data-m="FORWARD" disabled aria-label="Forward">↑</button><button data-m="RIGHT" disabled aria-label="Right">→</button></div>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <label class="slide"><span>Blink strength needed <output id="oHi"></output></span><input type="range" id="setHi" min="30" max="80" step="5"><small>Lower catches more blinks. Higher ignores more accidental ones.</small></label>
+    <label class="slide"><span>Extra strength for forward <output id="oSingle"></output></span><input type="range" id="setSingle" min="0" max="120" step="5"><small id="singleHint">Makes a single blink count only when it is firm.</small></label>
+    <label class="slide"><span>Move time <output id="oDur"></output></span><input type="range" id="setDur" min="200" max="2000" step="100"></label>
+    <label class="slide"><span>Motor power <output id="oPow"></output></span><input type="range" id="setPow" min="30" max="100" step="5"></label>
+    <button id="btnReset" class="link">Reset settings</button>
+  </section>
+  <p class="foot">Wear the Octopus on battery power only, never while it is plugged into a wall charger or computer. Not a medical device.</p>
+</main>
+
+<button id="stop">STOP</button>
+
+<div id="cueScreen" hidden>
+  <button id="cueCancel">Cancel</button>
+  <div id="cueStep"></div><div id="cueTitle"></div><div id="cueSub"></div>
+</div>
+<script src="detector.js?v=1"></script>
+<script src="app.js?v=1"></script>
+</body>
+</html>
