@@ -235,7 +235,29 @@ requestAnimationFrame(draw);
 
 // ---------- cues ----------
 let cueRunning = false, cueStop = false, audio = null;
-function beep(f = 880, len = 0.12) { try { const o = audio.createOscillator(), a = audio.createGain(); o.frequency.value = f; a.gain.value = 0.25; o.connect(a); a.connect(audio.destination); o.start(); o.stop(audio.currentTime + len); } catch (_) {} }
+// iPhones mute web page sounds when the phone is on silent. Asking for "playback" and keeping a silent
+// <audio> element running makes the beeps count as media, which plays anyway. Must be called from a tap.
+let hush = null;
+function silentWav() {
+  const n = 4000, v = new DataView(new ArrayBuffer(44 + n * 2)), str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true); v.setUint32(28, 16000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([v.buffer], {type: 'audio/wav'}));
+}
+function soundOn() {
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) {}
+  try { if (!hush) { hush = new Audio(silentWav()); hush.loop = true; hush.setAttribute('playsinline', ''); } const p = hush.play(); if (p) p.catch(() => {}); } catch (_) {}
+  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); return audio.resume().catch(() => {}); } catch (_) { return Promise.resolve(); }
+}
+function soundOff() { try { if (hush) hush.pause(); } catch (_) {} }
+function beep(f = 880, len = 0.15) {
+  try {
+    if (audio.state !== 'running') audio.resume();
+    const o = audio.createOscillator(), a = audio.createGain(), t = audio.currentTime;
+    o.frequency.value = f; a.gain.setValueAtTime(0.6, t); a.gain.setValueAtTime(0.6, t + len - 0.02); a.gain.linearRampToValueAtTime(0, t + len);
+    o.connect(a); a.connect(audio.destination); o.start(t); o.stop(t + len);
+  } catch (_) {}
+}
 class Cancelled extends Error {}
 function cancelCue() { if (cueRunning) cueStop = true; }
 $('cueCancel').onclick = cancelCue;
@@ -248,11 +270,11 @@ async function cue(code, sec, title, sub, step, go) {
 async function runCues(fn) {
   if (cueRunning) return;
   disarm(); stopCar(); notice('');
-  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (_) {}
+  soundOn();
   cueRunning = true; cueStop = false; rec = {Y: [], raw: [], ctr: [], mark: []}; $('cueScreen').hidden = false;
   try { await fn(); }
   catch (e) { if (!(e instanceof Cancelled)) notice(e.message); else notice(streaming ? 'Cancelled.' : 'Stopped because the Octopus disconnected.'); }
-  finally { if (rec.Y.length) { sessions.push(rec); $('btnSave').hidden = false; } rec = null; marker = 0; cueRunning = false; onCommand = null; $('cueScreen').hidden = true; refresh(); idleText(); }
+  finally { if (rec.Y.length) { sessions.push(rec); $('btnSave').hidden = false; } rec = null; marker = 0; cueRunning = false; onCommand = null; $('cueScreen').hidden = true; soundOff(); refresh(); idleText(); }
 }
 const sessions = [];
 
@@ -315,6 +337,7 @@ function showCfg() {
   if (det) Object.assign(det.r, rules());
 }
 for (const [id, k] of [['setHi', 'hi'], ['setSingle', 'single'], ['setDur', 'dur'], ['setPow', 'pow']]) $(id).oninput = () => { cfg[k] = +$(id).value; store.set('settings', cfg); showCfg(); };
+$('btnSound').onclick = async () => { await soundOn(); beep(); setTimeout(() => { if (!cueRunning) soundOff(); }, 600); };
 $('btnReset').onclick = () => { cfg = Object.assign({}, DEFAULTS); store.set('settings', cfg); showCfg(); };
 
 // ---------- simulated board: goes through the same packet parser ----------
