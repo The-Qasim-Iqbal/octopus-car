@@ -1,5 +1,5 @@
 'use strict';
-const {FS, NCH, SCALE, FULL_SCALE_UV, BlinkBand, BlinkCounter, learnProfile, PacketParser, median} = Octo;
+const {FS, NCH, SCALE, FULL_SCALE_UV, BlinkBand, BlinkCounter, learnProfile, judgeCues, GapFiller, PacketParser, median} = Octo;
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const now = () => performance.now();
@@ -21,7 +21,7 @@ function notice(t) { $('notice').textContent = t || ''; $('notice').hidden = !t;
 
 // ---------- incoming signal ----------
 let band, det = null, lastDataAt = 0, longestGap = 0, streaming = false, demo = null;
-let rec = null;                                       // {Y, raw, ctr, mark} while calibrating or practising
+let rec = null;                                       // {Y, raw, ctr, mark, fill} while calibrating or practising
 let marker = 0, onCommand = null;
 const TR = FS * 5;                                    // 5 s of trace
 const trace = Array.from({length: NCH}, () => new Float32Array(TR)), proj = new Float32Array(TR), dots = [];
@@ -29,19 +29,17 @@ let tIdx = 0;
 const railed = new Array(NCH).fill(0);
 const parser = new PacketParser(onSample);
 
-function resetStream() { parser.reset(); band = new BlinkBand(); det = profile ? new BlinkCounter(profile, rules()) : null; longestGap = 0; lastDataAt = 0; trace.forEach(t => t.fill(0)); proj.fill(0); dots.length = 0; prev = null; }
+function resetStream() { parser.reset(); band = new BlinkBand(); det = profile ? new BlinkCounter(profile, rules()) : null; longestGap = 0; lastDataAt = 0; trace.forEach(t => t.fill(0)); proj.fill(0); dots.length = 0; filler = new GapFiller(feed); }
 function rules() { return {hi_frac: cfg.hi / 100, lo_frac: Math.min(0.25, cfg.hi / 100 * 0.6), single_min_frac: cfg.single / 100}; }
-let prev = null;
+let filler = new GapFiller(feed);
 function onSample(v, ctr, gap) {
-  // Keep the timing right when readings are lost: fill short gaps with a straight line.
-  if (gap && prev && gap < 60) for (let g = 1; g <= gap; g++) { const f = new Float64Array(NCH); for (let c = 0; c < NCH; c++) f[c] = prev[c] + (v[c] - prev[c]) * g / (gap + 1); feed(f, (ctr - gap - 1 + g + 256) & 255); }
-  else if (gap >= 60 && det) det.reset();
-  feed(v, ctr); prev = v;
+  filler.push(Array.from(v), ctr, gap);
+  if (gap >= 60 && det) { det.reset(); det.lockUntil = det.n + FS / 2; }           // too long a gap to trust a blink count across it
 }
-function feed(v, ctr) {
+function feed(v, ctr, filled) {
   const y = band.step(v, new Float64Array(NCH));
   for (let c = 0; c < NCH; c++) { trace[c][tIdx % TR] = y[c]; if (Math.abs(v[c]) > 0.95 * FULL_SCALE_UV) railed[c]++; }
-  if (rec) { rec.Y.push(y); rec.raw.push(v); rec.ctr.push(ctr); rec.mark.push(marker); }
+  if (rec) { rec.Y.push(y); rec.raw.push(v); rec.ctr.push(ctr); rec.mark.push(marker); rec.fill.push(filled ? 1 : 0); }
   if (det) {
     const ev = det.step(y);
     proj[tIdx % TR] = det.x / det.amp;
@@ -271,7 +269,7 @@ async function runCues(fn) {
   if (cueRunning) return;
   disarm(); stopCar(); notice('');
   soundOn();
-  cueRunning = true; cueStop = false; rec = {Y: [], raw: [], ctr: [], mark: []}; $('cueScreen').hidden = false;
+  cueRunning = true; cueStop = false; rec = {Y: [], raw: [], ctr: [], mark: [], fill: []}; $('cueScreen').hidden = false;
   try { await fn(); }
   catch (e) { if (!(e instanceof Cancelled)) notice(e.message); else notice(streaming ? 'Cancelled.' : 'Stopped because the Octopus disconnected.'); }
   finally { if (rec.Y.length) { sessions.push(rec); $('btnSave').hidden = false; } rec = null; marker = 0; cueRunning = false; onCommand = null; $('cueScreen').hidden = true; soundOff(); refresh(); idleText(); }
@@ -283,23 +281,31 @@ $('btnCal').onclick = () => runCues(async () => {
   try {
     await cue(51, 4, 'Get comfortable', 'Look at the phone and relax your face.');
     const nat0 = await cue(50, 20, 'Look around', 'Blink as you normally would. This shows the app which blinks to ignore.');
-    const nat1 = rec.Y.length, cues = [];
-    for (let i = 1; i <= 8; i++) {
-      await cue(51, 1.5, 'Get ready', 'One firm blink on the beep', `${i} of 8`);
-      cues.push(await cue(52, 2.5, 'Blink once', '', `${i} of 8`, true));
-      await cue(51, 2.5 + Math.random(), 'Relax', '', `${i} of 8`);
+    const nat1 = rec.Y.length, cues = [], NEED = 6, MAX = 16;
+    const deadNow = () => railed.map((n, c) => n > 0.05 * rec.Y.length ? c : -1).filter(c => c >= 0);
+    const SAY = {good: 'Good blink', none: 'No clear blink seen', moving: 'Too much movement', odd: 'Different from the others'};
+    const TIP = {good: '', none: 'Press the board closer to your skin.', moving: 'Hold still.', odd: 'Keep each blink the same.'};
+    let j = {status: [], good: []}, got = 0;
+    while (got < NEED || j.status[j.status.length - 1] !== 'good') {
+      const last4 = j.status.slice(-4);
+      if (cues.length >= MAX || (last4.length === 4 && last4.every(s => s === 'none'))) break;
+      await cue(51, 1.5, 'Get ready', 'One firm blink on the beep', `${got} of ${NEED} good blinks`);
+      cues.push(await cue(52, 2.5, 'Blink once', '', `${got} of ${NEED} good blinks`, true));
+      j = judgeCues(rec.Y, cues, deadNow()); got = j.good.length;
+      const s = cues.length === 1 && j.status[0] === 'odd' ? 'good' : j.status[j.status.length - 1];
+      await cue(51, 2.5 + Math.random(), SAY[s], TIP[s], `${got} of ${NEED} good blinks`);
     }
-    const dead = railed.map((n, c) => n > 0.05 * rec.Y.length ? c : -1).filter(c => c >= 0);
-    const p = learnProfile(rec.Y, cues, dead);
-    const spread = Math.min(...p.amps) / p.blink_amp, good = p.match.filter((m, i) => m > 0.8 && p.amps[i] > 0.5 * p.blink_amp).length;
+    const dead = deadNow(), n = {none: 0, moving: 0, odd: 0, good: 0}; j.status.forEach(s => n[s]++);
+    if (got < NEED) throw new Error(`Calibration needs ${NEED} good blinks and got ${got} of ${cues.length}. ` + (n.none >= Math.max(n.moving, n.odd) ? 'Most had no clear signal. Tighten the headband so all the pins touch, just above your eyebrows, then try again.' : n.moving >= n.odd ? 'The board was moving. Settle the headband first, then try again without touching it.' : 'The blinks looked different from each other. Try again with the same firm blink each time.'));
+    const good = j.good, p = learnProfile(rec.Y, good, dead);
     // replay the recording: how many cues and natural blinks would this calibration see?
     const test = new BlinkCounter(p, rules()); let seen = 0, natural = 0, natPeak = 0, lateEnd = nat1 + FS;
-    const inCue = n => cues.some(a => n >= a && n < a + 4 * FS);
+    const inCue = n => good.some(a => n >= a && n < a + 4 * FS);
     rec.Y.forEach((y, n) => { const e = test.step(y); if (n > nat0 + FS && n < nat1) natPeak = Math.max(natPeak, test.x / p.blink_amp); if (!e || e.type !== 'command') return; if (inCue(n)) { if (e.blinks === 1) seen++; } else if (n > nat0 && n < lateEnd) natural++; });
-    if (good < 5 || seen < 5) { det = oldDet; throw new Error(`Only ${Math.min(good, seen)} of 8 blinks were clear. Press the board against your forehead just above the eyebrows, wait a minute, then calibrate again.`); }
+    if (seen < 0.7 * good.length) throw new Error(`The app could count only ${seen} of your ${good.length} good blinks. Try again with quick, firm blinks.`);
     profile = {weights: p.weights, blink_amp: p.blink_amp}; det = new BlinkCounter(profile, rules());
     const lostPct = 100 * (parser.lost - lost0) / Math.max(1, parser.got - got0 + parser.lost - lost0);
-    $('calInfo').textContent = `Calibrated: ${seen} of 8 blinks recognized. Natural blinks in 20 seconds that would have moved the car: ${natural}.` + (dead.length ? ` Left out channel ${dead.map(c => c + 1).join(', ')} (no contact).` : '') + (lostPct > 2 ? ` ${lostPct.toFixed(1)}% of readings were lost, so results may be off.` : '');
+    $('calInfo').textContent = `Calibrated: ${seen} of ${good.length} good blinks recognized. Natural blinks in 20 seconds that would have moved the car: ${natural}.` + (dead.length ? ` Left out channel ${dead.map(c => c + 1).join(', ')} (no contact).` : '') + (lostPct > 2 ? ` ${lostPct.toFixed(1)}% of readings were lost, so results may be off.` : '');
     const sug = Math.ceil(natPeak * 1.1 * 20) * 5;
     $('singleHint').textContent = natural && sug <= 80 ? `Your natural blinks reached ${Math.round(natPeak * 100)}% of a firm blink. Try ${sug}% here to ignore them.` : natural ? `Your natural blinks reached ${Math.round(natPeak * 100)}% of a firm blink, so forward will sometimes set itself off.` : 'Makes a single blink count only when it is firm.';
   } finally { if (!det) det = oldDet; }
@@ -323,8 +329,8 @@ $('btnPractice').onclick = () => runCues(async () => {
 
 // ---------- save recording (same columns as the PC app, so blink_counter.py can read it) ----------
 $('btnSave').onclick = async () => {
-  const rows = ['t_ms,counter,' + Array.from({length: NCH}, (_, c) => `ch${c + 1}_uV`).join(',') + ',marker']; let n = 0;
-  for (const s of sessions) for (let i = 0; i < s.raw.length; i++) rows.push((n++ * 4) + ',' + s.ctr[i] + ',' + Array.from(s.raw[i], x => x.toFixed(2)).join(',') + ',' + s.mark[i]);
+  const rows = ['t_ms,counter,' + Array.from({length: NCH}, (_, c) => `ch${c + 1}_uV`).join(',') + ',marker,filled']; let n = 0;
+  for (const s of sessions) for (let i = 0; i < s.raw.length; i++) rows.push((n++ * 4) + ',' + s.ctr[i] + ',' + Array.from(s.raw[i], x => x.toFixed(2)).join(',') + ',' + s.mark[i] + ',' + s.fill[i]);
   const file = new File([rows.join('\n')], `octopus16_phone_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`, {type: 'text/csv'});
   try { if (navigator.canShare && navigator.canShare({files: [file]})) { await navigator.share({files: [file]}); return; } } catch (e) { if (e.name === 'AbortError') return; }
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
@@ -349,8 +355,10 @@ function startDemo() {
     const due = Math.floor((now() - demo.t) / 4), pkts = []; if (due - demo.n > 500) { demo.t = now() - demo.n * 4; return; }
     while (demo.n < due) {
       const k = demo.n++, p = new Uint8Array(51); p[0] = 0xA0; p[1] = k & 255; p[50] = 0xC0;
+      if (demo.skip > 0) { demo.skip--; continue; } if (Math.random() < 0.003) demo.skip = 1 + Math.floor(Math.random() * 10);   // like the real link
+      const hum = 2500 * Math.sin(2 * Math.PI * 60 * k / FS);
       let b = 0; for (const s of demo.q) { const u = (k - s.at) / 80; if (u > 0 && u < 1) b += s.a * Math.sin(Math.PI * u) ** 2; }
-      for (let c = 0; c < NCH; c++) { demo.w[c] = demo.w[c] * .995 + (Math.random() - .5) * 8; const r = Math.round((15000 + c * 400 + demo.w[c] + (Math.random() - .5) * 20 + b * SIM_W[c]) / SCALE) & 0xFFFFFF; p[2 + c * 3] = r >> 16; p[3 + c * 3] = (r >> 8) & 255; p[4 + c * 3] = r & 255; }
+      for (let c = 0; c < NCH; c++) { demo.w[c] = demo.w[c] * .995 + (Math.random() - .5) * 8; const r = Math.round((15000 + c * 400 + demo.w[c] + (Math.random() - .5) * 20 + hum * (c % 5 - 2) / 2 + b * SIM_W[c]) / SCALE) & 0xFFFFFF; p[2 + c * 3] = r >> 16; p[3 + c * 3] = (r >> 8) & 255; p[4 + c * 3] = r & 255; }
       pkts.push(...p);
     }
     demo.q = demo.q.filter(s => demo.n - s.at < 100);
@@ -358,7 +366,7 @@ function startDemo() {
   }, 20);
   lastDataAt = now(); $('demoPad').hidden = false; $('btnDemo').hidden = true; setStreaming(true);
 }
-function stopDemo() { if (!demo) return; clearInterval(demo.timer); demo = null; profile = null; det = null; $('demoPad').hidden = true; $('btnDemo').hidden = false; $('calInfo').textContent = 'Calibrate each time you put the board on. It takes about 80 seconds.'; }
+function stopDemo() { if (!demo) return; clearInterval(demo.timer); demo = null; profile = null; det = null; $('demoPad').hidden = true; $('btnDemo').hidden = false; $('calInfo').textContent = 'Calibrate each time you put the board on. It takes 1 to 2 minutes.'; }
 $('btnDemo').onclick = () => { if (!streaming && !eegWanted) startDemo(); };
 document.querySelectorAll('[data-b]').forEach(b => b.onclick = () => simBlink(+b.dataset.b));
 // In the simulation, cues blink by themselves so calibration and practice can be tried.

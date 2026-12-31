@@ -76,6 +76,26 @@ class BlinkCounter {                               // feed it band-passed sample
   }
 }
 
+// Fills lost readings. Mains hum is far bigger than a blink, so joining the ends with a straight line breaks the hum
+// and leaves a false spike. 25 readings are exactly 6 cycles of 60 Hz, so the hum is continued from 25 readings ago
+// and then tilted to meet the next real reading.
+class GapFiller {
+  constructor(out) { this.out = out; this.h = []; }
+  push(v, ctr, gap) {
+    const h = this.h, P = 25, k = h.length;
+    if (gap && k >= P) {
+      for (let i = 0; i <= gap; i++) h.push(h[h.length - P]);
+      const e = h.pop().map((x, c) => v[c] - x);                      // where the continued hum misses the real reading
+      for (let i = 1; i <= gap; i++) {
+        const f = h[k + i - 1].map((x, c) => x + e[c] * i / (gap + 1));
+        h[k + i - 1] = f; this.out(f, (ctr - gap - 1 + i + 512) & 255, true);
+      }
+    }
+    h.push(v); if (h.length > 4 * P) h.splice(0, h.length - P);
+    this.out(v, ctr, false);
+  }
+}
+
 function median(a) { const s = Array.from(a).sort((x, y) => x - y), m = s.length >> 1; return !s.length ? NaN : s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
 
 // Y: array of band-passed 16-channel samples. cues: sample index of each cued single blink. dead: channels to leave out.
@@ -107,6 +127,24 @@ function learnProfile(Y, cues, dead) {
   return {weights: v, blink_amp: median(amps), amps, match};
 }
 
+// Judges each cued blink: 'good', 'none' (nothing above the noise), 'moving' (signal not calm) or 'odd' (unlike the others).
+function judgeCues(Y, cues, dead) {
+  dead = dead || [];
+  const q = cues.map(a => {
+    const pre = Y.slice(Math.max(0, a - FS), a), med = Array.from({length: NCH}, (_, c) => median(pre.slice(-60).map(y => y[c])));
+    const size = y => { let s = 0; for (let c = 0; c < NCH; c++) if (!dead.includes(c)) s += (y[c] - med[c]) ** 2; return Math.sqrt(s); };
+    const noise = median(pre.map(size)); let best = 0, k = a;
+    for (let i = a; i < Math.min(Y.length, a + 2 * FS); i++) { const s = size(Y[i]); if (s > best) { best = s; k = i; } }
+    return {noise, size: best, u: med.map((m, c) => dead.includes(c) ? 0 : (Y[k][c] - m) / (best || 1))};
+  });
+  const st = q.map(x => x.noise > 150 ? 'moving' : x.size < 200 || x.size < 4 * x.noise ? 'none' : 'odd');
+  const cos = (a, b) => { let s = 0; for (let c = 0; c < NCH; c++) s += a.u[c] * b.u[c]; return s; };
+  let group = [];
+  q.forEach((x, i) => { if (st[i] !== 'odd') return; const g = q.map((y, j) => j).filter(j => st[j] === 'odd' && cos(x, q[j]) > 0.7 && q[j].size < 4 * x.size && q[j].size > x.size / 4); if (g.length >= group.length) group = g; });
+  if (group.length > 1 || cues.length === 1) group.forEach(j => st[j] = 'good');
+  return {status: st, good: group.map(j => cues[j]), detail: q};
+}
+
 class PacketParser {                               // also handles packets split across notifications
   constructor(onSample) { this.on = onSample; this.reset(); }
   reset() { this.buf = new Uint8Array(0); this.last = -1; this.got = 0; this.lost = 0; this.bad = 0; }
@@ -130,6 +168,6 @@ class PacketParser {                               // also handles packets split
   }
 }
 
-const api = {FS, NCH, PKT, SCALE, FULL_SCALE_UV, RULES, COMMANDS, BlinkBand, BlinkCounter, learnProfile, PacketParser, median};
+const api = {FS, NCH, PKT, SCALE, FULL_SCALE_UV, RULES, COMMANDS, BlinkBand, BlinkCounter, learnProfile, judgeCues, GapFiller, PacketParser, median};
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Octo = api;
 })(typeof self !== 'undefined' ? self : this);
